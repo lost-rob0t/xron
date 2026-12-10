@@ -1,0 +1,481 @@
+#!/usr/bin/env sh
+# xron - persistent one-time job scheduler (one script, POSIX sh + jq).
+#
+# Recurring work belongs in cron / systemd timers. xron adds ONE thing on
+# top: deterministic one-time jobs at an exact future timestamp, so an
+# agent can schedule delayed follow-ups without deciding when the job
+# fires. `xron tick` (a * * * * * cron line) claims every queued job
+# whose runAt is due and dispatches it. No AI polling; timing belongs
+# entirely to xron.
+#
+# Jobs are plain JSON files under <root>/state/xron/<state>/, so the
+# queue survives restarts. Missed deadlines (host asleep) fire on the
+# next tick, oldest-first, bounded by XRON_MAX_CONCURRENT.
+set -eu
+
+usage() {
+    cat >&2 <<'EOF'
+xron - persistent one-time job scheduler
+
+usage:
+  xron add (--at ISO|--epoch N|--delay SECONDS) [--cwd DIR] [--tag LABEL]
+           [--max-attempts N] [--idem KEY] [--id ID] -- COMMAND [ARG...]
+  xron tick                     claim due jobs, dispatch one worker each
+  xron run-job ID               internal: run one claimed job + finalize
+  xron list [queue|running|done|failed|cancelled|all]
+  xron show ID
+  xron cancel ID                queued: move out; running: cancel at finalize
+  xron reschedule ID (--at ISO|--epoch N|--delay SECONDS)
+  xron retry ID [--at ISO|--delay SECONDS]   requeue a failed job
+  xron prune [--days N]         drop done/cancelled older than N days (14)
+  xron install | remove         manage the * * * * * tick crontab line
+
+env: XRON_ROOT            state root (default: checkout root; tests redirect)
+     XRON_STATE_DIR       job store (default $XRON_ROOT/state/xron)
+     XRON_LOG_DIR         worker logs (default $XRON_ROOT/state/logs)
+     XRON_MAX_CONCURRENT  parallel workers (default 2)
+     XRON_JOB_TIMEOUT     stale running reclaim age (default 7200s)
+     XRON_BACKOFF_BASE    retry backoff base, 300*2^(n-1) cap 1d (default 300s)
+     XRON_TICK_LOCK_SECS  tick lock age (default 120s)
+     XRON_NO_SYSTEMD_RUN=1  force nohup dispatch; on systemd hosts each
+                        worker normally gets its own transient --user unit
+                        so the tick's oneshot cgroup teardown cannot
+                        SIGTERM it mid-run
+     XRON_GIT_SYNC       auto|off|on - commit+push state moves each tick
+                        when the state dir is a nested git repo (default
+                        auto: sync only a nested <root>/state repo, never
+                        the root itself)
+     XRON_GIT_NAME / XRON_GIT_EMAIL / XRON_GIT_BRANCH  sync identity
+                        (default xron / xron@localhost / main)
+EOF
+    exit 64
+}
+
+SCRIPT_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+SELF=${XRON_BIN:-$SCRIPT_ROOT/bin/xron}
+ROOT=${XRON_ROOT:-$SCRIPT_ROOT}
+STDIR=${XRON_STATE_DIR:-$ROOT/state/xron}
+LOGDIR=${XRON_LOG_DIR:-$ROOT/state/logs}
+MAXCONC=${XRON_MAX_CONCURRENT:-2}
+JOB_TIMEOUT=${XRON_JOB_TIMEOUT:-7200}
+BACKOFF_BASE=${XRON_BACKOFF_BASE:-300}
+TICK_LOCK_SECS=${XRON_TICK_LOCK_SECS:-120}
+GIT_BRANCH=${XRON_GIT_BRANCH:-main}
+BEGIN_MARK='# xron'
+END_MARK='# xron end'
+
+now() { date +%s; }
+die() { echo "xron: $*" >&2; exit "${2:-64}"; }
+
+# Only the process that holds the tick lock may clear it (a plain `xron
+# list` must never delete a live tick's lock). The EXIT trap preserves
+# the exit status it was given — an `exit 0` here would override every
+# die/usage exit code in the script.
+LOCK_HELD=
+cleanup() {
+    rc=$?
+    if [ -n "$LOCK_HELD" ]; then
+        rm -rf "$STDIR/lock" 2>/dev/null || true
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+
+ensure_dirs() { mkdir -p "$STDIR"/queue "$STDIR"/running "$STDIR"/done \
+             "$STDIR"/failed "$STDIR"/cancelled "$LOGDIR"; }
+
+jget() { jq -er "$2" "$STDIR/$1/$3.json"; }          # state field file
+jset() { # state field value file  -> atomic rewrite
+    s=$1; f=$2; v=$3; file=$4
+    tmp=$STDIR/$s/.$file.json.tmp.$$
+    jq --arg f "$f" --arg v "$v" '.[$f] = ($v | if test("^[0-9]+$") then tonumber else . end)' \
+        "$STDIR/$s/$file.json" > "$tmp" && mv "$tmp" "$STDIR/$s/$file.json"
+}
+jmove() { mv "$STDIR/$1/$3.json" "$STDIR/$2/$3.json"; }
+
+parse_when() { # --at ISO | --epoch N | --delay SECONDS -> epoch on stdout
+    [ $# -eq 2 ] || die "need exactly one of --at/--epoch/--delay"
+    case $1 in
+        --at)    t=$(date -u -d "$2" +%s 2>/dev/null) || die "bad --at '$2' (ISO8601)" ;;
+        --epoch) case $2 in (*[!0-9]*|'') die "--epoch wants an integer" ;; esac; t=$2 ;;
+        --delay) case $2 in (*[!0-9]*|'') die "--delay wants integer seconds" ;; esac; t=$(( $(now) + $2 )) ;;
+    esac
+    [ -n "${t:-}" ] && echo "$t"
+}
+
+new_id() { echo "$(date +%Y%m%d-%H%M%S)-$(head -c 64 /dev/urandom | cksum | cut -c1-8)"; }
+
+dispatch_worker() { # id -> 0 when a worker started OUTSIDE this cgroup
+    id=$1
+    # nohup does not survive systemd's control-group teardown when the
+    # tick unit finishes (workers died mid-run for days before this was
+    # diagnosed); on systemd hosts each worker gets its own transient
+    # unit instead. NOTE: never gate on `is-system-running` — a single
+    # failed unrelated unit reports "degraded" and would silently
+    # disable transient dispatch forever.
+    #
+    # run-job only needs the state dir to find the job file; forward the
+    # configured XRON_* environment explicitly because systemd --user
+    # units do not inherit the caller's environment.
+    set -- "$SELF" run-job "$id"
+    for v in XRON_ROOT XRON_STATE_DIR XRON_LOG_DIR XRON_MAX_CONCURRENT \
+             XRON_JOB_TIMEOUT XRON_BACKOFF_BASE XRON_TICK_LOCK_SECS \
+             XRON_NO_SYSTEMD_RUN; do
+        eval "val=\${$v:-}"
+        [ -n "$val" ] && set -- "--setenv=$v=$val" "$@"
+    done
+    if [ -z "${XRON_NO_SYSTEMD_RUN:-}" ] \
+       && command -v systemd-run >/dev/null 2>&1; then
+        if systemctl --user is-active --quiet "xron-job-$id.service" 2>/dev/null; then
+            return 0   # a worker for this job is already up
+        fi
+        cwd=$(jq -er '.cwd // ""' "$STDIR/running/$id.json" 2>/dev/null) || cwd=
+        wd=${cwd:-$ROOT}
+        if systemd-run --user --collect --unit="xron-job-$id" \
+            --property=StandardOutput=append:"$LOGDIR/xron-$id.log" \
+            --property=StandardError=append:"$LOGDIR/xron-$id.log" \
+            --working-directory="$wd" \
+            "$@" >/dev/null 2>&1; then
+            return 0
+        fi
+        echo "xron: systemd-run failed for $id — nohup fallback" >&2
+    fi
+    nohup "$SELF" run-job "$id" </dev/null \
+        >>"$LOGDIR/xron-$id.log" 2>&1 &
+    return 0
+}
+
+job_write() { # state json-file-name  (full JSON on stdin)
+    cat > "$STDIR/$1/.$2.json.tmp.$$"
+    mv "$STDIR/$1/.$2.json.tmp.$$" "$STDIR/$1/$2.json"
+}
+
+# find where a job id (or idem key) lives; echoes "<state>/<file>"
+locate() {
+    for s in queue running "done" failed cancelled; do
+        [ -f "$STDIR/$s/$1.json" ] && { echo "$s $1"; return 0; }
+    done
+    return 1
+}
+
+find_idem() {
+    for s in queue running "done" failed cancelled; do
+        [ -d "$STDIR/$s" ] || continue
+        for f in "$STDIR/$s"/*.json; do
+            [ -f "$f" ] || continue
+            [ "$(jq -er '.idem // ""' "$f" 2>/dev/null)" = "$1" ] && { echo "$s $(basename "$f" .json)"; return 0; }
+        done
+    done
+    return 1
+}
+
+cmd_add() {
+    cwd=; tag=; maxa=3; idem=; id=; when=
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --cwd)  cwd=$2; shift 2 ;;
+            --tag)  tag=$2; shift 2 ;;
+            --max-attempts) case $2 in (*[!0-9]*|'') die "--max-attempts wants an integer" ;; esac; maxa=$2; shift 2 ;;
+            --idem) idem=$2; shift 2 ;;
+            --id)   id=$2; shift 2 ;;
+            --at|--epoch|--delay) [ -z "$when" ] || die "only one of --at/--epoch/--delay"
+                    when=$1; wv=$2; shift 2 ;;
+            --)     shift; break ;;
+            *)      die "unknown add option: $1" ;;
+        esac
+    done
+    [ -n "$when" ] || die "add: one of --at/--epoch/--delay required"
+    [ "$#" -gt 0 ] || die "add: COMMAND required after --"
+    [ -z "$cwd" ] || [ -d "$cwd" ] || die "add: --cwd '$cwd' is not a directory"
+    runAt=$(parse_when "$when" "$wv")
+    [ -n "$id" ] || id=$(new_id)
+    ensure_dirs
+    locate "$id" >/dev/null && die "job id exists: $id" 67
+
+    if [ -n "$idem" ]; then
+        if hit=$(find_idem "$idem"); then
+            hs=${hit%% *}; hf=${hit##* }
+            case $hs in
+                queue|running)
+                    jset "$hs" runAt "$runAt" "$hf"
+                    jset "$hs" updatedAt "$(now)" "$hf"
+                    echo "rescheduled existing job $hf ($hs) runAt=$runAt"
+                    exit 0 ;;
+                done) echo "duplicate: idem '$idem' already executed as $hf (done)"; exit 0 ;;
+            esac
+        fi
+    fi
+
+    nows=$(now)
+    # Encode argv as JSON without routing it through jq's option parser
+    # (jq --args eats dash-leading arguments like `sh -c`): each arg is
+    # NUL-separated on stdin and split back into an array. NUL is the one
+    # byte POSIX argv cannot contain, so this is lossless.
+    args_json=$(printf '%s\0' "$@" | jq -Rs 'split("\u0000") | .[:-1]') \
+        || die "add: failed to encode command"
+    job=$(jq -cn --arg id "$id" --arg cwd "$cwd" --arg tag "$tag" --arg idem "$idem" \
+        --argjson cmd "$args_json" \
+        --argjson runAt "$runAt" --argjson maxAttempts "$maxa" --argjson t "$nows" \
+        '{id:$id, cmd:$cmd, cwd:$cwd, tag:$tag, runAt:$runAt,
+          attempts:0, maxAttempts:$maxAttempts, idem:$idem,
+          createdAt:$t, updatedAt:$t, lastError:"", doneAt:null}') \
+        || die "add: failed to encode job"
+    printf '%s\n' "$job" | job_write queue "$id"
+    echo "queued $id cmd=($* ) runAt=$runAt ($(date -u -d @"$runAt" +%Y-%m-%dT%H:%M:%SZ))${tag:+ tag=$tag}"
+}
+
+acquire_tick_lock() {
+    if mkdir "$STDIR/lock" 2>/dev/null; then
+        LOCK_HELD=1
+        return 0
+    fi
+    age=$(( $(now) - $(stat -c %Y "$STDIR/lock" 2>/dev/null || echo 0) ))
+    if [ "$age" -gt "$TICK_LOCK_SECS" ]; then
+        rm -rf "$STDIR/lock"
+        mkdir "$STDIR/lock" 2>/dev/null || exit 0
+        LOCK_HELD=1
+    else
+        exit 0  # a live tick owns the claim loop; it will dispatch
+    fi
+}
+
+sync_state_git() {
+    case ${XRON_GIT_SYNC:-auto} in off) return 0 ;; esac
+    if [ -d "$ROOT/state/.git" ]; then
+        repo=$ROOT/state
+    elif [ "${XRON_GIT_SYNC:-auto}" = on ] \
+         && git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+        repo=$ROOT
+    else
+        return 0
+    fi
+    git -C "$repo" add -A >/dev/null 2>&1 || true
+    git -C "$repo" diff --cached --quiet >/dev/null 2>&1 ||
+        git -C "$repo" -c user.name="${XRON_GIT_NAME:-xron}" \
+            -c user.email="${XRON_GIT_EMAIL:-xron@localhost}" \
+            commit -qm "state: xron tick $(date -u +%Y%m%d-%H%M%S)" >/dev/null 2>&1 || true
+    git -C "$repo" push --quiet origin "HEAD:$GIT_BRANCH" >/dev/null 2>&1 || true
+}
+
+cmd_tick() {
+    ensure_dirs
+    acquire_tick_lock
+    # stale reclaim FIRST: with all slots occupied by dead jobs the busy-defer
+    # below would exit before reclaim ever ran (wedged forever, 2026-11-19)
+    t=$(now)
+    for r in "$STDIR"/running/*.json; do
+        [ -f "$r" ] || continue
+        id=$(basename "$r" .json)
+        age=$(( t - $(stat -c %Y "$r" 2>/dev/null || echo 0) ))
+        if [ "$age" -gt "$JOB_TIMEOUT" ]; then
+            attempts=$(jq -er '.attempts' "$r" 2>/dev/null) || continue  # worker may finalize concurrently
+            maxa=$(jq -er '.maxAttempts // 3' "$r" 2>/dev/null) || maxa=3
+            # cap the loop: a job that keeps going stale is dead-lettered, not
+            # requeued forever (wedged jobs once cycled at attempts 64/35)
+            if [ $(( attempts + 1 )) -ge "$maxa" ]; then
+                jq -S --arg e "stale reclaim exhausted at $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                    '.lastError = $e' "$r" > "$r.tmp" 2>/dev/null \
+                    && mv "$r.tmp" "$r"
+                jmove running failed "$id" 2>/dev/null || true
+                echo "xron: FAILED $id (stale after $attempts attempts — dead-lettered)"
+                continue
+            fi
+            if jq -S '.attempts = $a' --argjson a $(( attempts + 1 )) "$r" > "$r.tmp" 2>/dev/null && mv "$r.tmp" "$r"; then
+                jmove running queue "$id" 2>/dev/null || true
+                echo "xron: requeued stale job $id (attempt $(( attempts + 1 )))"
+            fi
+        fi
+    done
+    slots=$MAXCONC
+    for r in "$STDIR"/running/*.json; do [ -f "$r" ] && slots=$(( slots - 1 )); done
+    [ "$slots" -gt 0 ] || { echo "xron: $MAXCONC workers busy; deferring"; sync_state_git; exit 0; }
+
+    # due = queued jobs with runAt <= now, oldest first (fairness; no starvation)
+    for f in "$STDIR"/queue/*.json; do
+        [ -f "$f" ] || continue
+        runAt=$(jq -er '.runAt' "$f" 2>/dev/null) || continue
+        [ "$runAt" -le "$t" ] && echo "$runAt $(basename "$f" .json)"
+    done | sort -n | while read -r _ra id; do
+        [ "$slots" -gt 0 ] || break
+        # claim: the mv is the atomic hand-off; loser of the race skips
+        if mv "$STDIR/queue/$id.json" "$STDIR/running/$id.json" 2>/dev/null; then
+            # worker may finish (and move the file) before we stamp it; ignore
+            jset running updatedAt "$t" "$id" 2>/dev/null || true
+            dispatch_worker "$id" \
+                && echo "xron: dispatched $id" \
+                || echo "xron: dispatch FAILED $id"
+            slots=$(( slots - 1 ))
+        fi
+    done
+
+    # publish queue/claim moves when the state dir is a nested repo, so
+    # other clients can pull them. Best-effort, never fails the tick.
+    sync_state_git
+}
+
+cmd_run_job() { # internal: exactly one claimed job, then finalize
+    id=${1:-}
+    [ -n "$id" ] || die "run-job: id required"
+    [ -f "$STDIR/running/$id.json" ] || die "job not in running/: $id"
+    argv=$(jq -er '.cmd | map(@sh) | join(" ")' "$STDIR/running/$id.json" 2>/dev/null) \
+        || die "job $id has no cmd array"
+    [ -n "$argv" ] || die "job $id has an empty cmd"
+    cwd=$(jq -er '.cwd // ""' "$STDIR/running/$id.json" 2>/dev/null) || cwd=
+    [ -z "$cwd" ] || cd "$cwd" 2>/dev/null || die "job $id cwd missing: $cwd"
+
+    rc=0
+    eval "set -- $argv"
+    "$@" || rc=$?
+
+    if [ -f "$STDIR/running/$id.json" ]; then # may have been cancelled mid-run
+        if [ "$(jget running '.cancelRequested // ""' "$id")" = "1" ]; then
+            jmove running cancelled "$id"
+            jset cancelled updatedAt "$(now)" "$id"
+            echo "xron: cancelled $id (was running)"
+            return "$rc"
+        fi
+        if [ "$rc" -eq 0 ]; then
+            jset running doneAt "$(now)" "$id"
+            jmove running "done" "$id"
+            echo "xron: done $id"
+        else
+            attempts=$(jget running .attempts "$id")
+            maxa=$(jget running .maxAttempts "$id")
+            attempts=$(( attempts + 1 ))
+            jset running attempts "$attempts" "$id"
+            jset running lastError "worker exit $rc at $(date -u +%Y-%m-%dT%H:%M:%SZ)" "$id"
+            if [ "$attempts" -ge "$maxa" ]; then
+                jmove running failed "$id"
+                echo "xron: FAILED $id after $attempts attempts (exit $rc)"
+            else
+                delay=$BACKOFF_BASE
+                n=$(( attempts - 1 ))
+                while [ "$n" -gt 0 ]; do
+                    delay=$(( delay * 2 ))
+                    n=$(( n - 1 ))
+                done
+                [ "$delay" -gt 86400 ] && delay=86400
+                jset running runAt "$(($(now) + delay))" "$id"
+                jmove running queue "$id"
+                echo "xron: retry $id in ${delay}s (attempt $attempts/$maxa, exit $rc)"
+            fi
+        fi
+    fi
+    return "$rc"
+}
+
+cmd_cancel() {
+    id=${1:-}; [ -n "$id" ] || die "cancel: id required"
+    where=$(locate "$id") || die "no such job: $id"
+    s=${where%% *}
+    case $s in
+        queue)   jmove queue cancelled "$id"; jset cancelled updatedAt "$(now)" "$id"; echo "cancelled $id" ;;
+        running) jset running cancelRequested "1" "$id"; echo "cancel requested for running job $id (honored at finalize)" ;;
+        *)       jset "$s" updatedAt "$(now)" "$id"; echo "job $id already $s" ;;
+    esac
+}
+
+cmd_reschedule() {
+    id=${1:-}; shift
+    [ -n "$id" ] || die "reschedule: id required"
+    where=$(locate "$id") || die "no such job: $id"
+    s=${where%% *}
+    [ "$s" = queue ] || die "reschedule: job $id is $s (only queued jobs)"
+    [ $# -ge 2 ] || die "reschedule: need --at/--epoch/--delay"
+    runAt=$(parse_when "$1" "$2")
+    jset queue runAt "$runAt" "$id"
+    jset queue updatedAt "$(now)" "$id"
+    echo "rescheduled $id runAt=$runAt"
+}
+
+cmd_retry() {
+    id=${1:-}; shift
+    [ -n "$id" ] || die "retry: id required"
+    where=$(locate "$id") || die "no such job: $id"
+    s=${where%% *}
+    case $s in
+        failed|cancelled) ;;
+        queue) echo "already queued"; exit 0 ;;
+        *) die "retry: job $id is $s" ;;
+    esac
+    if [ $# -ge 2 ]; then runAt=$(parse_when "$1" "$2"); else runAt=$(now); fi
+    mv "$STDIR/$s/$id.json" "$STDIR/queue/$id.json"
+    jset queue runAt "$runAt" "$id"
+    jset queue attempts "0" "$id"
+    jset queue updatedAt "$(now)" "$id"
+    echo "requeued $id runAt=$runAt"
+}
+
+cmd_list() {
+    what=${1:-all}
+    states=$what
+    [ "$what" = all ] && states="queue running done failed cancelled"
+    for s in $states; do
+        [ -d "$STDIR/$s" ] || continue
+        for f in "$STDIR/$s"/*.json; do
+            [ -f "$f" ] || continue
+            jq -r --arg s "$s" '[$s, .id, (.tag // ""), (.cmd | join(" ")),
+                (.runAt | tostring), (.attempts | tostring),
+                (.maxAttempts | tostring), (.idem // ""),
+                ((.lastError // "") | if length > 60 then .[0:60] else . end)] | @tsv' "$f"
+        done
+    done | sort -k5,5n | {
+        if command -v column >/dev/null 2>&1; then
+            column -t -s "$(printf '\t')"
+        else
+            cat
+        fi
+    }
+}
+
+cmd_show() {
+    id=${1:-}; [ -n "$id" ] || die "show: id required"
+    where=$(locate "$id") || die "no such job: $id"
+    jq . "$STDIR/${where%% *}/$id.json"
+}
+
+cmd_prune() {
+    days=14
+    [ "${1:-}" = --days ] && { days=$2; shift 2; }
+    mins=$(( days * 1440 ))
+    for s in "done" cancelled; do
+        [ -d "$STDIR/$s" ] || continue
+        find "$STDIR/$s" -name '*.json' -maxdepth 1 -mmin +"$mins" -print -delete 2>/dev/null
+    done | sed 's/^/pruned /'
+}
+
+cmd_install() {
+    command -v crontab >/dev/null 2>&1 || die "no crontab available" 69
+    line="* * * * * $SELF tick >> $LOGDIR/cron.log 2>&1"
+    # strip our whole block, drop any stale tick line, keep the rest
+    { crontab -l 2>/dev/null | awk -v b="$BEGIN_MARK" -v e="$END_MARK" \
+        '$0==b{skip=1;next} $0==e{skip=0;next} !skip' \
+        | grep -v "xron tick" || true
+      echo "$line"
+    } | crontab -
+    echo "installed: * * * * * xron tick ($SELF)"
+}
+
+cmd_remove() {
+    command -v crontab >/dev/null 2>&1 || die "no crontab available" 69
+    crontab -l 2>/dev/null | grep -v "xron tick" | crontab - || true
+    echo "removed tick line"
+}
+
+CMD=${1:-help}
+[ "$#" -gt 0 ] && shift
+case $CMD in
+    add)        cmd_add "$@" ;;
+    tick)       cmd_tick ;;
+    run-job)    cmd_run_job "$@" ;;
+    list)       ensure_dirs; cmd_list "${1:-all}" ;;
+    show)       cmd_show "$@" ;;
+    cancel)     cmd_cancel "$@" ;;
+    reschedule) cmd_reschedule "$@" ;;
+    retry)      cmd_retry "$@" ;;
+    prune)      ensure_dirs; cmd_prune "$@" ;;
+    install)    cmd_install ;;
+    remove)     cmd_remove ;;
+    help|-h|--help) usage ;;
+    *)          usage ;;
+esac

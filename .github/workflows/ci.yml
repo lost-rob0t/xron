@@ -1,0 +1,27 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: syntax
+        run: sh -n bin/xron
+
+      - name: deps
+        run: |
+          command -v shellcheck >/dev/null 2>&1 || {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq shellcheck
+          }
+          command -v jq >/dev/null 2>&1 || sudo apt-get install -y -qq jq
+
+      - name: lint
+        run: shellcheck -s sh bin/xron
+
+      - name: tests
+        run: python3 tests/test_xron.py -v
