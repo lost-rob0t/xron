@@ -280,6 +280,11 @@ class XronTest(unittest.TestCase):
         self.assertTrue(self.wait_states(["done"]))
         self.assertEqual(self.calls(), [args])
 
+    def test_newline_in_args_rejected(self):
+        r = self.x("add", "--delay", "0", "--", self.stub, "line1\nline2")
+        self.assertEqual(r.returncode, 64)
+        self.assertIn("newlines", r.stderr)
+
     # -- 12. per-job cwd honored -------------------------------------------
     def test_cwd_honored(self):
         marker = os.path.join(self.tmp, "cwd.txt")

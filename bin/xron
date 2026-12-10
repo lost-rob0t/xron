@@ -208,10 +208,15 @@ cmd_add() {
 
     nows=$(now)
     # Encode argv as JSON without routing it through jq's option parser
-    # (jq --args eats dash-leading arguments like `sh -c`): each arg is
-    # NUL-separated on stdin and split back into an array. NUL is the one
-    # byte POSIX argv cannot contain, so this is lossless.
-    args_json=$(printf '%s\0' "$@" | jq -Rs 'split("\u0000") | .[:-1]') \
+    # (jq --args eats dash-leading arguments like `sh -c`) and without
+    # NUL separators (jq 1.6 -R input truncates at NUL). Newline-separated
+    # args survive everywhere jq 1.6+; args containing newlines are
+    # rejected up front instead of silently corrupting the job.
+    case "$*" in
+        *'
+'*) die "add: command arguments may not contain newlines" ;;
+    esac
+    args_json=$(printf '%s\n' "$@" | jq -Rs 'split("\n") | .[:-1]') \
         || die "add: failed to encode command"
     job=$(jq -cn --arg id "$id" --arg cwd "$cwd" --arg tag "$tag" --arg idem "$idem" \
         --argjson cmd "$args_json" \
