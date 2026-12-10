@@ -21,7 +21,9 @@ jobs:
           command -v jq >/dev/null 2>&1 || sudo apt-get install -y -qq jq
 
       - name: lint
-        run: shellcheck -s sh bin/xron
+        run: shellcheck -s sh -x bin/xron runners/*.sh runners/pi runners/opencode runners/claude runners/codex runners/zara runners/agent-prolog
 
       - name: tests
-        run: python3 tests/test_xron.py -v
+        run: |
+          python3 tests/test_xron.py -v
+          python3 tests/test_runners.py -v

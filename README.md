@@ -132,6 +132,35 @@ nix profile install github:lost-rob0t/xron  # or use the flake from a checkout
 
 Or just run it from a clone — the script self-locates its root.
 
+## Agent harness runners
+
+`runners/` ships out-of-the-box adapters for coding-agent harnesses, so a
+one-time job can dispatch straight into an agent session. All adapters
+share one contract: `runners/<harness> [--model M] PROMPT [EXTRA...]`,
+binary resolved from a `<NAME>_BIN` override or `PATH` (exit 69 if
+missing — the job retries, then dead-letters), and the harness's exit
+status propagates unchanged.
+
+| Runner | Harness invocation | `--model` |
+|---|---|---|
+| `runners/pi` | `pi --print` | `--model M` |
+| `runners/opencode` | `opencode run` | `--model M` |
+| `runners/claude` | `claude -p` | `--model M` |
+| `runners/codex` | `codex exec` | `-m M` |
+| `runners/zara` | `zara --agent` | forwarded verbatim (zara's `--model` is STT) |
+| `runners/agent-prolog` | `agentProlog` | forwarded verbatim |
+
+```sh
+xron add --cwd ~/myrepo --delay 0 -- \
+    ~/xron/runners/pi --model anthropic/claude-sonnet-4 "triage failing CI on main"
+
+xron add --cwd ~/myrepo --at "2026-12-11T09:00:00" --idem issue-42 \
+    -- ~/xron/runners/claude "implement issue #42" --dangerously-skip-permissions
+```
+
+Worker output lands in `$XRON_LOG_DIR/xron-<id>.log` alongside xron's own
+finalize messages.
+
 ## Integrating an agent runner
 
 xron is deliberately generic: a job is an argv array, nothing more. The

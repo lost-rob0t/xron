@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+# xron runner: codex — non-interactive run (codex exec).
+# usage: runners/codex [--model M] PROMPT [EXTRA CODEX ARGS...]
+# env:  CODEX_BIN  binary override (default: PATH lookup)
+set -eu
+# shellcheck disable=SC2034  # consumed by lib.sh (xr_die)
+XR_NAME=codex
+# shellcheck source=runners/lib.sh
+. "$(dirname -- "$0")/lib.sh"
+xr_model "$@"
+shift "$xr_shift"
+xr_need_bin CODEX_BIN codex
+if [ -n "$xr_model" ]; then
+    exec "$xr_bin" exec -m "$xr_model" "$@"
+fi
+exec "$xr_bin" exec "$@"

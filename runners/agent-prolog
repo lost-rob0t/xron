@@ -1,0 +1,18 @@
+#!/usr/bin/env sh
+# xron runner: agentProlog — standalone coding agent on prolog-rlm.
+# The product CLI is evolving; the adapter forwards the prompt verbatim
+# so the entry contract can settle without touching xron jobs.
+# usage: runners/agent-prolog [--model M] PROMPT [EXTRA ARGS...]
+# env:  AGENTPROLOG_BIN  binary override (default: PATH lookup)
+set -eu
+# shellcheck disable=SC2034  # consumed by lib.sh (xr_die)
+XR_NAME=agent-prolog
+# shellcheck source=runners/lib.sh
+. "$(dirname -- "$0")/lib.sh"
+xr_model "$@"
+shift "$xr_shift"
+xr_need_bin AGENTPROLOG_BIN agentProlog
+if [ -n "$xr_model" ]; then
+    set -- --model "$xr_model" "$@"
+fi
+exec "$xr_bin" "$@"

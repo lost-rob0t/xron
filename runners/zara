@@ -1,0 +1,18 @@
+#!/usr/bin/env sh
+# xron runner: zara — direct agent conversation mode (zara --agent).
+# zara's own --model is the STT model, not the LLM; the adapter forwards
+# it verbatim instead of interpreting it.
+# usage: runners/zara [--model M] PROMPT [EXTRA ZARA ARGS...]
+# env:  ZARA_BIN  binary override (default: PATH lookup)
+set -eu
+# shellcheck disable=SC2034  # consumed by lib.sh (xr_die)
+XR_NAME=zara
+# shellcheck source=runners/lib.sh
+. "$(dirname -- "$0")/lib.sh"
+xr_model "$@"
+shift "$xr_shift"
+xr_need_bin ZARA_BIN zara
+if [ -n "$xr_model" ]; then
+    set -- --model "$xr_model" "$@"
+fi
+exec "$xr_bin" --agent "$@"

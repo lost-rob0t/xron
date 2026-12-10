@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+# xron runner: pi — non-interactive coding agent (pi --print).
+# usage: runners/pi [--model M] PROMPT [EXTRA PI ARGS...]
+# env:  PI_BIN  binary override (default: PATH lookup)
+set -eu
+# shellcheck disable=SC2034  # consumed by lib.sh (xr_die)
+XR_NAME=pi
+# shellcheck source=runners/lib.sh
+. "$(dirname -- "$0")/lib.sh"
+xr_model "$@"
+shift "$xr_shift"
+xr_need_bin PI_BIN pi
+if [ -n "$xr_model" ]; then
+    exec "$xr_bin" --print --model "$xr_model" "$@"
+fi
+exec "$xr_bin" --print "$@"

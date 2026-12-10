@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+# xron runner: opencode — headless single-message run (opencode run).
+# usage: runners/opencode [--model M] PROMPT [EXTRA OPENCODE ARGS...]
+# env:  OPENCODE_BIN  binary override (default: PATH lookup)
+set -eu
+# shellcheck disable=SC2034  # consumed by lib.sh (xr_die)
+XR_NAME=opencode
+# shellcheck source=runners/lib.sh
+. "$(dirname -- "$0")/lib.sh"
+xr_model "$@"
+shift "$xr_shift"
+xr_need_bin OPENCODE_BIN opencode
+if [ -n "$xr_model" ]; then
+    exec "$xr_bin" run --model "$xr_model" "$@"
+fi
+exec "$xr_bin" run "$@"

@@ -1,0 +1,18 @@
+#!/usr/bin/env sh
+# xron runner: claude-code — non-interactive print mode (claude -p).
+# For fully unattended jobs append permission flags yourself, e.g.:
+#   runners/claude "refactor x" --dangerously-skip-permissions
+# usage: runners/claude [--model M] PROMPT [EXTRA CLAUDE ARGS...]
+# env:  CLAUDE_BIN  binary override (default: PATH lookup)
+set -eu
+# shellcheck disable=SC2034  # consumed by lib.sh (xr_die)
+XR_NAME=claude
+# shellcheck source=runners/lib.sh
+. "$(dirname -- "$0")/lib.sh"
+xr_model "$@"
+shift "$xr_shift"
+xr_need_bin CLAUDE_BIN claude
+if [ -n "$xr_model" ]; then
+    exec "$xr_bin" -p --model "$xr_model" "$@"
+fi
+exec "$xr_bin" -p "$@"
